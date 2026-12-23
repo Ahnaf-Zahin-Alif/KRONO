@@ -1,0 +1,560 @@
+use std::collections::VecDeque;
+use uuid::Uuid;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Platform {
+    Linux,
+    Windows,
+    Android,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Session {
+    pub id: String,
+    pub raw_app_id: String,
+    pub platform: Platform,
+    pub window_title: Option<String>,
+    pub started_at: i64,
+    pub ended_at: i64,
+    pub duration_sec: i64,
+    pub is_idle: bool,
+    pub is_finalized: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ActivitySnapshot {
+    pub timestamp: i64,
+    pub raw_app_id: String,
+    pub window_title: Option<String>,
+    pub idle_sec: u64,
+    pub is_locked: bool,
+}
+
+pub trait ActivityCollector {
+    fn current_activity(&mut self) -> Result<ActivitySnapshot, String>;
+}
+
+pub struct MockActivityCollector {
+    snapshots: VecDeque<ActivitySnapshot>,
+}
+
+impl MockActivityCollector {
+    pub fn new(snapshots: Vec<ActivitySnapshot>) -> Self {
+        Self {
+            snapshots: VecDeque::from(snapshots),
+        }
+    }
+}
+
+impl ActivityCollector for MockActivityCollector {
+    fn current_activity(&mut self) -> Result<ActivitySnapshot, String> {
+        self.snapshots
+            .pop_front()
+            .ok_or_else(|| "no more mock snapshots".to_string())
+    }
+}
+
+pub struct SessionTracker {
+    platform: Platform,
+    idle_threshold_sec: u64,
+    max_poll_gap_sec: i64,
+    active: Option<Session>,
+    finalized: Vec<Session>,
+    floor: Option<i64>,
+    last_poll_ts: Option<i64>,
+}
+
+impl SessionTracker {
+    pub fn new(platform: Platform, idle_threshold_sec: u64, max_poll_gap_sec: i64) -> Self {
+        Self {
+            platform,
+            idle_threshold_sec,
+            max_poll_gap_sec,
+            active: None,
+            finalized: Vec::new(),
+            floor: None,
+            last_poll_ts: None,
+        }
+    }
+
+    fn alloc_id() -> String {
+        Uuid::new_v4().to_string()
+    }
+
+    fn finalize_active(&mut self, end_ts: i64) {
+        if let Some(mut s) = self.active.take() {
+            let clamped_end = end_ts.max(s.started_at);
+            s.ended_at = clamped_end;
+            s.duration_sec = clamped_end - s.started_at;
+            s.is_finalized = true;
+            self.floor = Some(self.floor.map_or(clamped_end, |f| f.max(clamped_end)));
+            self.finalized.push(s);
+        }
+    }
+
+    fn start_session(
+        &mut self,
+        raw_app_id: String,
+        window_title: Option<String>,
+        started_at: i64,
+        ended_at: i64,
+        is_idle: bool,
+    ) {
+        let clamped_end = ended_at.max(started_at);
+        self.active = Some(Session {
+            id: Self::alloc_id(),
+            raw_app_id,
+            platform: self.platform.clone(),
+            window_title,
+            started_at,
+            ended_at: clamped_end,
+            duration_sec: clamped_end - started_at,
+            is_idle,
+            is_finalized: false,
+        });
+    }
+
+    pub fn poll(&mut self, collector: &mut dyn ActivityCollector) -> Result<(), String> {
+        let snap = collector.current_activity()?;
+
+        if let Some(prev_ts) = self.last_poll_ts {
+            if snap.timestamp.saturating_sub(prev_ts) > self.max_poll_gap_sec {
+                if let Some(last_checkpoint) = self.active.as_ref().map(|s| s.ended_at) {
+                    self.finalize_active(last_checkpoint);
+                }
+                self.floor = Some(self.floor.map_or(snap.timestamp, |f| f.max(snap.timestamp)));
+            }
+        }
+        self.last_poll_ts = Some(
+            self.last_poll_ts
+                .map_or(snap.timestamp, |t| t.max(snap.timestamp)),
+        );
+
+        if snap.is_locked {
+            self.finalize_active(snap.timestamp);
+            self.floor = Some(self.floor.map_or(snap.timestamp, |f| f.max(snap.timestamp)));
+            return Ok(());
+        }
+
+        if snap.idle_sec >= self.idle_threshold_sec {
+            let idle_sec_i64 = i64::try_from(snap.idle_sec).unwrap_or(i64::MAX);
+            let last_input_at = snap.timestamp.saturating_sub(idle_sec_i64);
+            match self.active.as_mut() {
+                Some(s) if !s.is_idle => {
+                    let backdated_end = last_input_at.max(s.started_at);
+                    self.finalize_active(backdated_end);
+                    let idle_start = self
+                        .floor
+                        .map_or(backdated_end, |f| backdated_end.max(f))
+                        .min(snap.timestamp);
+                    self.start_session("idle".into(), None, idle_start, snap.timestamp, true);
+                }
+                Some(s) => {
+                    s.ended_at = snap.timestamp.max(s.started_at);
+                    s.duration_sec = s.ended_at - s.started_at;
+                }
+                None => {
+                    let idle_start = self
+                        .floor
+                        .map_or(last_input_at, |f| last_input_at.max(f))
+                        .min(snap.timestamp);
+                    self.start_session("idle".into(), None, idle_start, snap.timestamp, true);
+                }
+            }
+            return Ok(());
+        }
+
+        match self.active.as_mut() {
+            Some(s) if !s.is_idle && s.raw_app_id == snap.raw_app_id => {
+                s.ended_at = snap.timestamp.max(s.started_at);
+                s.duration_sec = s.ended_at - s.started_at;
+                s.window_title = snap.window_title;
+            }
+            Some(_) => {
+                self.finalize_active(snap.timestamp);
+                self.start_session(
+                    snap.raw_app_id,
+                    snap.window_title,
+                    snap.timestamp,
+                    snap.timestamp,
+                    false,
+                );
+            }
+            None => {
+                self.start_session(
+                    snap.raw_app_id,
+                    snap.window_title,
+                    snap.timestamp,
+                    snap.timestamp,
+                    false,
+                );
+            }
+        }
+
+        Ok(())
+    }
+
+    pub fn active_session(&self) -> Option<&Session> {
+        self.active.as_ref()
+    }
+
+    pub fn finalized_sessions(&self) -> &[Session] {
+        &self.finalized
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use uuid::Version;
+
+    #[test]
+    fn test_desktop_session_uses_uuid_v4() {
+        let mut mock = MockActivityCollector::new(vec![
+            ActivitySnapshot {
+                timestamp: 0,
+                raw_app_id: "code-oss".into(),
+                window_title: Some("lib.rs".into()),
+                idle_sec: 0,
+                is_locked: false,
+            },
+            ActivitySnapshot {
+                timestamp: 10,
+                raw_app_id: "brave-browser".into(),
+                window_title: Some("Docs".into()),
+                idle_sec: 0,
+                is_locked: false,
+            },
+        ]);
+
+        let mut tracker = SessionTracker::new(Platform::Linux, 300, 60);
+        tracker.poll(&mut mock).unwrap();
+        tracker.poll(&mut mock).unwrap();
+
+        let first_id = &tracker.finalized_sessions()[0].id;
+        let second_id = &tracker.active_session().unwrap().id;
+
+        let u1 = Uuid::parse_str(first_id).expect("first ID must be valid UUID");
+        let u2 = Uuid::parse_str(second_id).expect("second ID must be valid UUID");
+
+        assert_eq!(u1.get_version(), Some(Version::Random));
+        assert_eq!(u2.get_version(), Some(Version::Random));
+        assert_ne!(u1, u2);
+    }
+
+    #[test]
+    fn test_poll_gap_finalizes_at_last_checkpoint() {
+        let mut mock = MockActivityCollector::new(vec![
+            ActivitySnapshot {
+                timestamp: 0,
+                raw_app_id: "code-oss".into(),
+                window_title: Some("lib.rs".into()),
+                idle_sec: 0,
+                is_locked: false,
+            },
+            ActivitySnapshot {
+                timestamp: 30,
+                raw_app_id: "code-oss".into(),
+                window_title: Some("lib.rs".into()),
+                idle_sec: 0,
+                is_locked: false,
+            },
+            ActivitySnapshot {
+                timestamp: 200,
+                raw_app_id: "code-oss".into(),
+                window_title: Some("lib.rs".into()),
+                idle_sec: 0,
+                is_locked: false,
+            },
+        ]);
+
+        let mut tracker = SessionTracker::new(Platform::Linux, 300, 60);
+        for _ in 0..3 {
+            tracker.poll(&mut mock).unwrap();
+        }
+
+        assert_eq!(tracker.finalized_sessions().len(), 1);
+        let finished = &tracker.finalized_sessions()[0];
+        assert_eq!(finished.started_at, 0);
+        assert_eq!(finished.ended_at, 30);
+        assert_eq!(finished.duration_sec, 30);
+
+        let resumed = tracker.active_session().expect("new session after gap");
+        assert_eq!(resumed.started_at, 200);
+        assert_eq!(resumed.ended_at, 200);
+        assert_eq!(resumed.duration_sec, 0);
+    }
+
+    #[test]
+    fn test_idle_does_not_start_before_previous_session_ends() {
+        let mut mock = MockActivityCollector::new(vec![
+            ActivitySnapshot {
+                timestamp: 0,
+                raw_app_id: "code-oss".into(),
+                window_title: Some("lib.rs".into()),
+                idle_sec: 0,
+                is_locked: false,
+            },
+            ActivitySnapshot {
+                timestamp: 50,
+                raw_app_id: "code-oss".into(),
+                window_title: Some("lib.rs".into()),
+                idle_sec: 0,
+                is_locked: true,
+            },
+            ActivitySnapshot {
+                timestamp: 100,
+                raw_app_id: "code-oss".into(),
+                window_title: Some("lib.rs".into()),
+                idle_sec: 300,
+                is_locked: false,
+            },
+        ]);
+
+        let mut tracker = SessionTracker::new(Platform::Linux, 300, 60);
+        for _ in 0..3 {
+            tracker.poll(&mut mock).unwrap();
+        }
+
+        let prev = &tracker.finalized_sessions()[0];
+        let idle = tracker.active_session().expect("idle session should start");
+
+        assert!(idle.is_idle);
+        assert_eq!(prev.ended_at, 50);
+        assert!(idle.started_at >= prev.ended_at);
+        assert_eq!(idle.started_at, 50);
+        assert_eq!(idle.ended_at, 100);
+        assert_eq!(idle.duration_sec, 50);
+    }
+
+    #[test]
+    fn test_idle_backdates_to_last_input() {
+        let mut mock = MockActivityCollector::new(vec![
+            ActivitySnapshot { timestamp: 0, raw_app_id: "code-oss".into(), window_title: Some("lib.rs".into()), idle_sec: 0, is_locked: false },
+            ActivitySnapshot { timestamp: 50, raw_app_id: "code-oss".into(), window_title: Some("lib.rs".into()), idle_sec: 0, is_locked: false },
+            ActivitySnapshot { timestamp: 100, raw_app_id: "code-oss".into(), window_title: Some("lib.rs".into()), idle_sec: 0, is_locked: false },
+            ActivitySnapshot { timestamp: 150, raw_app_id: "code-oss".into(), window_title: Some("lib.rs".into()), idle_sec: 50, is_locked: false },
+            ActivitySnapshot { timestamp: 200, raw_app_id: "code-oss".into(), window_title: Some("lib.rs".into()), idle_sec: 100, is_locked: false },
+            ActivitySnapshot { timestamp: 250, raw_app_id: "code-oss".into(), window_title: Some("lib.rs".into()), idle_sec: 150, is_locked: false },
+            ActivitySnapshot { timestamp: 300, raw_app_id: "code-oss".into(), window_title: Some("lib.rs".into()), idle_sec: 200, is_locked: false },
+            ActivitySnapshot { timestamp: 350, raw_app_id: "code-oss".into(), window_title: Some("lib.rs".into()), idle_sec: 250, is_locked: false },
+            ActivitySnapshot { timestamp: 400, raw_app_id: "code-oss".into(), window_title: Some("lib.rs".into()), idle_sec: 300, is_locked: false },
+        ]);
+
+        let mut tracker = SessionTracker::new(Platform::Linux, 300, 60);
+        for _ in 0..9 {
+            tracker.poll(&mut mock).unwrap();
+        }
+
+        assert_eq!(tracker.finalized_sessions().len(), 1);
+        let finished = &tracker.finalized_sessions()[0];
+        assert_eq!(finished.raw_app_id, "code-oss");
+        assert_eq!(finished.started_at, 0);
+        assert_eq!(finished.ended_at, 100);
+        assert_eq!(finished.duration_sec, 100);
+        assert!(!finished.is_idle);
+        assert!(finished.is_finalized);
+
+        let idle = tracker.active_session().expect("idle session should start");
+        assert!(idle.is_idle);
+        assert_eq!(idle.started_at, 100);
+        assert_eq!(idle.ended_at, 400);
+        assert_eq!(idle.duration_sec, 300);
+    }
+
+    #[test]
+    fn test_screen_lock_finalizes_and_stops_tracking() {
+        let mut mock = MockActivityCollector::new(vec![
+            ActivitySnapshot { timestamp: 0, raw_app_id: "code-oss".into(), window_title: Some("lib.rs".into()), idle_sec: 0, is_locked: false },
+            ActivitySnapshot { timestamp: 50, raw_app_id: "code-oss".into(), window_title: Some("lib.rs".into()), idle_sec: 0, is_locked: true },
+            ActivitySnapshot { timestamp: 100, raw_app_id: "code-oss".into(), window_title: Some("lib.rs".into()), idle_sec: 50, is_locked: true },
+            ActivitySnapshot { timestamp: 150, raw_app_id: "brave-browser".into(), window_title: Some("Docs".into()), idle_sec: 0, is_locked: false },
+        ]);
+
+        let mut tracker = SessionTracker::new(Platform::Linux, 300, 60);
+        tracker.poll(&mut mock).unwrap();
+        tracker.poll(&mut mock).unwrap();
+        assert!(tracker.active_session().is_none());
+
+        tracker.poll(&mut mock).unwrap();
+        assert!(tracker.active_session().is_none());
+        assert_eq!(tracker.finalized_sessions().len(), 1);
+        assert_eq!(tracker.finalized_sessions()[0].ended_at, 50);
+        assert_eq!(tracker.finalized_sessions()[0].duration_sec, 50);
+
+        tracker.poll(&mut mock).unwrap();
+        let resumed = tracker.active_session().expect("new session after unlock");
+        assert_eq!(resumed.raw_app_id, "brave-browser");
+        assert_eq!(resumed.started_at, 150);
+        assert!(!resumed.is_finalized);
+    }
+
+    #[test]
+    fn test_locked_time_is_not_counted_as_idle() {
+        let mut mock = MockActivityCollector::new(vec![
+            ActivitySnapshot { timestamp: 0, raw_app_id: "code-oss".into(), window_title: None, idle_sec: 0, is_locked: false },
+            ActivitySnapshot { timestamp: 50, raw_app_id: "code-oss".into(), window_title: None, idle_sec: 0, is_locked: true },
+            ActivitySnapshot { timestamp: 500, raw_app_id: "code-oss".into(), window_title: None, idle_sec: 450, is_locked: true },
+            ActivitySnapshot { timestamp: 600, raw_app_id: "code-oss".into(), window_title: None, idle_sec: 500, is_locked: false },
+        ]);
+
+        let mut tracker = SessionTracker::new(Platform::Linux, 300, 500);
+        for _ in 0..4 {
+            tracker.poll(&mut mock).unwrap();
+        }
+
+        let idle = tracker.active_session().expect("idle session should start");
+        assert!(idle.is_idle);
+        assert_eq!(idle.started_at, 500);
+        assert_eq!(idle.ended_at, 600);
+        assert_eq!(idle.duration_sec, 100);
+    }
+
+    #[test]
+    fn test_sleep_gap_is_not_counted_as_idle() {
+        let mut mock = MockActivityCollector::new(vec![
+            ActivitySnapshot { timestamp: 0, raw_app_id: "code-oss".into(), window_title: None, idle_sec: 0, is_locked: false },
+            ActivitySnapshot { timestamp: 30, raw_app_id: "code-oss".into(), window_title: None, idle_sec: 0, is_locked: false },
+            ActivitySnapshot { timestamp: 36_000, raw_app_id: "code-oss".into(), window_title: None, idle_sec: 36_000, is_locked: false },
+        ]);
+
+        let mut tracker = SessionTracker::new(Platform::Linux, 300, 60);
+        for _ in 0..3 {
+            tracker.poll(&mut mock).unwrap();
+        }
+
+        let idle = tracker.active_session().expect("idle session should start");
+        assert!(idle.is_idle);
+        assert_eq!(idle.started_at, 36_000);
+        assert_eq!(idle.ended_at, 36_000);
+        assert_eq!(idle.duration_sec, 0);
+    }
+
+    #[test]
+    fn test_idle_backdating_clamps_to_started_at() {
+        let mut mock = MockActivityCollector::new(vec![
+            ActivitySnapshot {
+                timestamp: 200,
+                raw_app_id: "code-oss".into(),
+                window_title: Some("lib.rs".into()),
+                idle_sec: 0,
+                is_locked: false,
+            },
+            ActivitySnapshot {
+                timestamp: 250,
+                raw_app_id: "code-oss".into(),
+                window_title: Some("lib.rs".into()),
+                idle_sec: 300,
+                is_locked: false,
+            },
+        ]);
+
+        let mut tracker = SessionTracker::new(Platform::Linux, 300, 60);
+        tracker.poll(&mut mock).unwrap();
+        tracker.poll(&mut mock).unwrap();
+
+        assert_eq!(tracker.finalized_sessions().len(), 1);
+        let finished = &tracker.finalized_sessions()[0];
+        assert_eq!(finished.started_at, 200);
+        assert_eq!(finished.ended_at, 200);
+        assert_eq!(finished.duration_sec, 0);
+        assert!(!finished.is_idle);
+        assert!(finished.is_finalized);
+
+        let idle = tracker.active_session().expect("idle session should start");
+        assert!(idle.is_idle);
+        assert_eq!(idle.started_at, 200);
+        assert_eq!(idle.ended_at, 250);
+        assert_eq!(idle.duration_sec, 50);
+    }
+
+    #[test]
+    fn test_transition_from_idle_back_to_active_app() {
+        let mut mock = MockActivityCollector::new(vec![
+            ActivitySnapshot { timestamp: 0, raw_app_id: "code-oss".into(), window_title: Some("lib.rs".into()), idle_sec: 0, is_locked: false },
+            ActivitySnapshot { timestamp: 50, raw_app_id: "code-oss".into(), window_title: Some("lib.rs".into()), idle_sec: 0, is_locked: false },
+            ActivitySnapshot { timestamp: 100, raw_app_id: "code-oss".into(), window_title: Some("lib.rs".into()), idle_sec: 0, is_locked: false },
+            ActivitySnapshot { timestamp: 150, raw_app_id: "code-oss".into(), window_title: Some("lib.rs".into()), idle_sec: 50, is_locked: false },
+            ActivitySnapshot { timestamp: 200, raw_app_id: "code-oss".into(), window_title: Some("lib.rs".into()), idle_sec: 100, is_locked: false },
+            ActivitySnapshot { timestamp: 250, raw_app_id: "code-oss".into(), window_title: Some("lib.rs".into()), idle_sec: 150, is_locked: false },
+            ActivitySnapshot { timestamp: 300, raw_app_id: "code-oss".into(), window_title: Some("lib.rs".into()), idle_sec: 200, is_locked: false },
+            ActivitySnapshot { timestamp: 350, raw_app_id: "code-oss".into(), window_title: Some("lib.rs".into()), idle_sec: 250, is_locked: false },
+            ActivitySnapshot { timestamp: 400, raw_app_id: "code-oss".into(), window_title: Some("lib.rs".into()), idle_sec: 300, is_locked: false },
+            ActivitySnapshot { timestamp: 450, raw_app_id: "brave-browser".into(), window_title: Some("Docs".into()), idle_sec: 0, is_locked: false },
+        ]);
+
+        let mut tracker = SessionTracker::new(Platform::Linux, 300, 60);
+        for _ in 0..10 {
+            tracker.poll(&mut mock).unwrap();
+        }
+
+        assert_eq!(tracker.finalized_sessions().len(), 2);
+        let idle = &tracker.finalized_sessions()[1];
+        assert!(idle.is_idle);
+        assert!(idle.is_finalized);
+        assert_eq!(idle.started_at, 100);
+        assert_eq!(idle.ended_at, 450);
+        assert_eq!(idle.duration_sec, 350);
+
+        let resumed = tracker.active_session().expect("active session should resume");
+        assert!(!resumed.is_idle);
+        assert!(!resumed.is_finalized);
+        assert_eq!(resumed.raw_app_id, "brave-browser");
+        assert_eq!(resumed.started_at, 450);
+        assert_eq!(resumed.ended_at, 450);
+        assert_eq!(resumed.duration_sec, 0);
+    }
+
+    #[test]
+    fn test_lock_immediately_after_poll_gap() {
+        let mut mock = MockActivityCollector::new(vec![
+            ActivitySnapshot {
+                timestamp: 0,
+                raw_app_id: "code-oss".into(),
+                window_title: Some("lib.rs".into()),
+                idle_sec: 0,
+                is_locked: false,
+            },
+            ActivitySnapshot {
+                timestamp: 30,
+                raw_app_id: "code-oss".into(),
+                window_title: Some("lib.rs".into()),
+                idle_sec: 0,
+                is_locked: false,
+            },
+            ActivitySnapshot {
+                timestamp: 200,
+                raw_app_id: "code-oss".into(),
+                window_title: Some("lib.rs".into()),
+                idle_sec: 0,
+                is_locked: true,
+            },
+            ActivitySnapshot {
+                timestamp: 250,
+                raw_app_id: "code-oss".into(),
+                window_title: Some("lib.rs".into()),
+                idle_sec: 300,
+                is_locked: false,
+            },
+        ]);
+
+        let mut tracker = SessionTracker::new(Platform::Linux, 300, 60);
+        for _ in 0..3 {
+            tracker.poll(&mut mock).unwrap();
+        }
+
+        assert!(tracker.active_session().is_none());
+        assert_eq!(tracker.finalized_sessions().len(), 1);
+        let finished = &tracker.finalized_sessions()[0];
+        assert_eq!(finished.started_at, 0);
+        assert_eq!(finished.ended_at, 30);
+        assert_eq!(finished.duration_sec, 30);
+
+        tracker.poll(&mut mock).unwrap();
+        let idle = tracker.active_session().expect("idle session should start after unlock");
+        assert!(idle.is_idle);
+        assert_eq!(idle.started_at, 200);
+        assert_eq!(idle.ended_at, 250);
+        assert_eq!(idle.duration_sec, 50);
+    }
+}
