@@ -1,0 +1,3 @@
+[workspace]
+members = ["krono-core", "krono-store", "krono-linux"]
+resolver = "2"

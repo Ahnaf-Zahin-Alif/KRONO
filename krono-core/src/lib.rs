@@ -218,6 +218,10 @@ impl SessionTracker {
     pub fn finalized_sessions(&self) -> &[Session] {
         &self.finalized
     }
+
+    pub fn drain_finalized(&mut self) -> Vec<Session> {
+        std::mem::take(&mut self.finalized)
+    }
 }
 
 #[cfg(test)]
