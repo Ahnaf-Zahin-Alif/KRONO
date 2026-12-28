@@ -79,9 +79,11 @@ impl SessionStore {
         let mut stmt = self
             .conn
             .prepare(
-                "SELECT raw_app_id, SUM(duration_sec) AS total_sec, COUNT(*) AS session_count
+                "SELECT raw_app_id,
+                        SUM(CASE WHEN ?1 IS NULL THEN duration_sec ELSE ended_at - MAX(started_at, ?1) END) AS total_sec,
+                        COUNT(*) AS session_count
                  FROM sessions
-                 WHERE is_idle = 0 AND (?1 IS NULL OR started_at >= ?1)
+                 WHERE is_idle = 0 AND (?1 IS NULL OR ended_at > ?1)
                  GROUP BY raw_app_id
                  ORDER BY total_sec DESC, raw_app_id ASC",
             )
@@ -258,13 +260,41 @@ mod tests {
                 session_count: 1,
             }]
         );
+        // Cross-window boundary: code-oss (0..60) contributes 20s after t=40.
+        assert_eq!(
+            store.app_totals(Some(40)).unwrap(),
+            vec![
+                AppTotal {
+                    raw_app_id: "zen".into(),
+                    total_sec: 40,
+                    session_count: 1,
+                },
+                AppTotal {
+                    raw_app_id: "code-oss".into(),
+                    total_sec: 20,
+                    session_count: 1,
+                },
+            ]
+        );
     }
 
     #[test]
     fn test_open_on_disk_handles_bare_filename_and_wal() {
+        struct Cleanup([String; 3]);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                for f in &self.0 {
+                    let _ = std::fs::remove_file(f);
+                }
+            }
+        }
+
         let bare = format!("krono-test-{}.db", std::process::id());
-        let wal = format!("{bare}-wal");
-        let shm = format!("{bare}-shm");
+        let _cleanup = Cleanup([
+            bare.clone(),
+            format!("{bare}-wal"),
+            format!("{bare}-shm"),
+        ]);
 
         let store = SessionStore::open(&bare).unwrap();
         let mode: String = store
@@ -273,10 +303,5 @@ mod tests {
             .unwrap();
         assert_eq!(mode.to_lowercase(), "wal");
         assert_eq!(store.session_count().unwrap(), 0);
-        drop(store);
-
-        let _ = std::fs::remove_file(&bare);
-        let _ = std::fs::remove_file(&wal);
-        let _ = std::fs::remove_file(&shm);
     }
 }
