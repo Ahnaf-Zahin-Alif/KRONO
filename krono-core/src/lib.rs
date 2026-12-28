@@ -54,10 +54,13 @@ impl ActivityCollector for MockActivityCollector {
     }
 }
 
+pub const DEFAULT_MAX_BACKWARD_JUMP_SEC: i64 = 10;
+
 pub struct SessionTracker {
     platform: Platform,
     idle_threshold_sec: u64,
     max_poll_gap_sec: i64,
+    max_backward_jump_sec: i64,
     active: Option<Session>,
     finalized: Vec<Session>,
     floor: Option<i64>,
@@ -70,11 +73,17 @@ impl SessionTracker {
             platform,
             idle_threshold_sec,
             max_poll_gap_sec,
+            max_backward_jump_sec: DEFAULT_MAX_BACKWARD_JUMP_SEC,
             active: None,
             finalized: Vec::new(),
             floor: None,
             last_poll_ts: None,
         }
+    }
+
+    pub fn with_max_backward_jump_sec(mut self, secs: i64) -> Self {
+        self.max_backward_jump_sec = secs.max(0);
+        self
     }
 
     fn alloc_id() -> String {
@@ -118,17 +127,25 @@ impl SessionTracker {
         let snap = collector.current_activity()?;
 
         if let Some(prev_ts) = self.last_poll_ts {
-            if snap.timestamp.saturating_sub(prev_ts) > self.max_poll_gap_sec {
+            let delta = snap.timestamp.saturating_sub(prev_ts);
+            if delta < -self.max_backward_jump_sec {
+                if let Some(last_checkpoint) = self.active.as_ref().map(|s| s.ended_at) {
+                    self.finalize_active(last_checkpoint);
+                }
+                self.floor = Some(snap.timestamp);
+                self.last_poll_ts = Some(snap.timestamp);
+            } else if delta > self.max_poll_gap_sec {
                 if let Some(last_checkpoint) = self.active.as_ref().map(|s| s.ended_at) {
                     self.finalize_active(last_checkpoint);
                 }
                 self.floor = Some(self.floor.map_or(snap.timestamp, |f| f.max(snap.timestamp)));
+                self.last_poll_ts = Some(prev_ts.max(snap.timestamp));
+            } else {
+                self.last_poll_ts = Some(prev_ts.max(snap.timestamp));
             }
+        } else {
+            self.last_poll_ts = Some(snap.timestamp);
         }
-        self.last_poll_ts = Some(
-            self.last_poll_ts
-                .map_or(snap.timestamp, |t| t.max(snap.timestamp)),
-        );
 
         if snap.is_locked {
             self.finalize_active(snap.timestamp);
@@ -150,7 +167,7 @@ impl SessionTracker {
                     self.start_session("idle".into(), None, idle_start, snap.timestamp, true);
                 }
                 Some(s) => {
-                    s.ended_at = snap.timestamp.max(s.started_at);
+                    s.ended_at = s.ended_at.max(snap.timestamp);
                     s.duration_sec = s.ended_at - s.started_at;
                 }
                 None => {
@@ -166,7 +183,7 @@ impl SessionTracker {
 
         match self.active.as_mut() {
             Some(s) if !s.is_idle && s.raw_app_id == snap.raw_app_id => {
-                s.ended_at = snap.timestamp.max(s.started_at);
+                s.ended_at = s.ended_at.max(snap.timestamp);
                 s.duration_sec = s.ended_at - s.started_at;
                 s.window_title = snap.window_title;
             }
@@ -556,5 +573,96 @@ mod tests {
         assert_eq!(idle.started_at, 200);
         assert_eq!(idle.ended_at, 250);
         assert_eq!(idle.duration_sec, 50);
+    }
+
+    #[test]
+    fn test_clock_rollback_finalizes_and_resets() {
+        let mut mock = MockActivityCollector::new(vec![
+            ActivitySnapshot {
+                timestamp: 10_000,
+                raw_app_id: "code-oss".into(),
+                window_title: Some("lib.rs".into()),
+                idle_sec: 0,
+                is_locked: false,
+            },
+            ActivitySnapshot {
+                timestamp: 10_005,
+                raw_app_id: "code-oss".into(),
+                window_title: Some("lib.rs".into()),
+                idle_sec: 0,
+                is_locked: false,
+            },
+            ActivitySnapshot {
+                timestamp: 6_400,
+                raw_app_id: "code-oss".into(),
+                window_title: Some("lib.rs".into()),
+                idle_sec: 0,
+                is_locked: false,
+            },
+            ActivitySnapshot {
+                timestamp: 6_405,
+                raw_app_id: "code-oss".into(),
+                window_title: Some("lib.rs".into()),
+                idle_sec: 0,
+                is_locked: false,
+            },
+        ]);
+
+        let mut tracker = SessionTracker::new(Platform::Linux, 300, 60);
+        for _ in 0..4 {
+            tracker.poll(&mut mock).unwrap();
+        }
+
+        assert_eq!(tracker.finalized_sessions().len(), 1);
+        let first = &tracker.finalized_sessions()[0];
+        assert!(first.is_finalized);
+        assert_eq!(first.started_at, 10_000);
+        assert_eq!(first.ended_at, 10_005);
+        assert_eq!(first.duration_sec, 5);
+
+        let second = tracker.active_session().expect("new session after rollback");
+        assert!(!second.is_finalized);
+        assert_eq!(second.started_at, 6_400);
+        assert_eq!(second.ended_at, 6_405);
+        assert_eq!(second.duration_sec, 5);
+    }
+
+    #[test]
+    fn test_small_backward_jitter_does_not_shrink_active_session() {
+        let mut mock = MockActivityCollector::new(vec![
+            ActivitySnapshot {
+                timestamp: 10_000,
+                raw_app_id: "code-oss".into(),
+                window_title: Some("lib.rs".into()),
+                idle_sec: 0,
+                is_locked: false,
+            },
+            ActivitySnapshot {
+                timestamp: 10_005,
+                raw_app_id: "code-oss".into(),
+                window_title: Some("lib.rs".into()),
+                idle_sec: 0,
+                is_locked: false,
+            },
+            ActivitySnapshot {
+                timestamp: 10_003,
+                raw_app_id: "code-oss".into(),
+                window_title: Some("lib.rs".into()),
+                idle_sec: 0,
+                is_locked: false,
+            },
+        ]);
+
+        let mut tracker = SessionTracker::new(Platform::Linux, 300, 60);
+        for _ in 0..3 {
+            tracker.poll(&mut mock).unwrap();
+        }
+
+        assert!(tracker.finalized_sessions().is_empty());
+        let active = tracker.active_session().expect("session stays active");
+        assert!(!active.is_finalized);
+        assert_eq!(active.started_at, 10_000);
+        assert_eq!(active.ended_at, 10_005);
+        assert_eq!(active.duration_sec, 5);
     }
 }
