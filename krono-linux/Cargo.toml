@@ -1,0 +1,9 @@
+[package]
+name = "krono-linux"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+krono-core = { path = "../krono-core" }
+krono-store = { path = "../krono-store" }
+serde_json = "1"
