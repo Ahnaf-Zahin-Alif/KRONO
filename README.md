@@ -1,6 +1,6 @@
 # KRONO
 
-Local-first activity and screen-time tracker for **Linux** (working today on Hyprland/Wayland), with **Windows** and **Mobile (Android)** tracks planned on top of a shared design.
+Local-first activity and screen-time tracker for **Linux (Hyprland / Wayland)**.
 
 No cloud server, no browser runtime, and no account required: sessions are recorded locally into SQLite in WAL mode.
 
@@ -14,19 +14,19 @@ KRONO/
 │   ├── src/idle.rs
 │   ├── krono.service
 │   └── quickshell/KronoWindow.qml
-└── PROGRESS.md     # Cross-platform milestones & dependency graph
+└── PROGRESS.md     # Linux milestone tracker
 ```
 
 ### What `krono-core` Enforces
 - Immutable session shape storing `raw_app_id` and `platform` (no baked-in display names or categories).
-- Unique UUIDv4 IDs for desktop sessions.
+- Unique UUIDv4 IDs for sessions.
 - Idle backdating to `last_input_at` (clamped to `>= started_at`).
 - Poll-gap finalization at the last checkpoint (never inflating across sleep/suspends).
 - Lock/sleep floor protection so locked/sleep intervals never leak into idle sessions.
 - Clock-rollback handling (`DEFAULT_MAX_BACKWARD_JUMP_SEC = 10`) and active-session no-shrink on small jitter.
 - Shutdown `finalize_at` gap cap so `SIGTERM` after sleep never credits sleep time to the last app.
 
-## Linux Quickstart (Hyprland / Wayland)
+## Quickstart (Hyprland / Wayland)
 
 ### 1. Build & Test
 ```bash
@@ -69,4 +69,4 @@ hl.bind(mainMod .. " + K", hl.dsp.global("quickshell:krono"))
 `KronoWindow.qml` resolves `krono-linux` via `Quickshell.env("HOME") + "/.local/bin/krono-linux"`, shows `Today`, `All Time`, and `Recent` views, and refreshes every 10 seconds only while open.
 
 ## Status
-See [PROGRESS.md](PROGRESS.md) for the milestone matrix across Linux (`main`), Windows (`feat/windows`), and Mobile (`feat/mobile`).
+See [PROGRESS.md](PROGRESS.md) — all 6 Linux milestones are complete (`6 / 6`).
