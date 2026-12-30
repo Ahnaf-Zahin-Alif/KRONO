@@ -22,7 +22,7 @@ PanelWindow {
     property var apps: []
     property var recent: []
 
-    readonly property string kronoBin: "/home/ahnaf/.local/bin/krono-linux"
+    readonly property string kronoBin: Quickshell.env("HOME") + "/.local/bin/krono-linux"
     readonly property string activeScope: tab === "all" ? "all" : (tab === "recent" ? loadedScope : "today")
     readonly property bool checkingDaemon: loadedAt === 0 && loading
 
