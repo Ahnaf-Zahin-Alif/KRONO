@@ -1,0 +1,15 @@
+[Unit]
+Description=KRONO Linux Activity Tracker Daemon
+Documentation=https://github.com/Ahnaf-Zahin-Alif/KRONO
+PartOf=graphical-session.target
+After=graphical-session.target
+
+[Service]
+Type=simple
+ExecStart=%h/.local/bin/krono-linux daemon
+Restart=on-failure
+RestartSec=5
+PassEnvironment=WAYLAND_DISPLAY HYPRLAND_INSTANCE_SIGNATURE XDG_RUNTIME_DIR XDG_SESSION_ID
+
+[Install]
+WantedBy=graphical-session.target

@@ -123,8 +123,20 @@ impl SessionTracker {
         });
     }
 
+    pub fn finalize_at(&mut self, end_ts: i64) {
+        let clamped = self.active.as_ref().map_or(end_ts, |s| {
+            if end_ts.saturating_sub(s.ended_at) > self.max_poll_gap_sec {
+                s.ended_at
+            } else {
+                end_ts.max(s.ended_at)
+            }
+        });
+        self.finalize_active(clamped);
+    }
+
     pub fn poll(&mut self, collector: &mut dyn ActivityCollector) -> Result<(), String> {
         let snap = collector.current_activity()?;
+        let mut effective_ts = snap.timestamp;
 
         if let Some(prev_ts) = self.last_poll_ts {
             let delta = snap.timestamp.saturating_sub(prev_ts);
@@ -141,6 +153,12 @@ impl SessionTracker {
                 self.floor = Some(self.floor.map_or(snap.timestamp, |f| f.max(snap.timestamp)));
                 self.last_poll_ts = Some(prev_ts.max(snap.timestamp));
             } else {
+                if let Some(floor) = self.floor {
+                    effective_ts = effective_ts.max(floor);
+                }
+                if let Some(active) = self.active.as_ref() {
+                    effective_ts = effective_ts.max(active.ended_at);
+                }
                 self.last_poll_ts = Some(prev_ts.max(snap.timestamp));
             }
         } else {
@@ -148,14 +166,14 @@ impl SessionTracker {
         }
 
         if snap.is_locked {
-            self.finalize_active(snap.timestamp);
-            self.floor = Some(self.floor.map_or(snap.timestamp, |f| f.max(snap.timestamp)));
+            self.finalize_active(effective_ts);
+            self.floor = Some(self.floor.map_or(effective_ts, |f| f.max(effective_ts)));
             return Ok(());
         }
 
         if snap.idle_sec >= self.idle_threshold_sec {
             let idle_sec_i64 = i64::try_from(snap.idle_sec).unwrap_or(i64::MAX);
-            let last_input_at = snap.timestamp.saturating_sub(idle_sec_i64);
+            let last_input_at = effective_ts.saturating_sub(idle_sec_i64);
             match self.active.as_mut() {
                 Some(s) if !s.is_idle => {
                     let backdated_end = last_input_at.max(s.started_at);
@@ -163,19 +181,19 @@ impl SessionTracker {
                     let idle_start = self
                         .floor
                         .map_or(backdated_end, |f| backdated_end.max(f))
-                        .min(snap.timestamp);
-                    self.start_session("idle".into(), None, idle_start, snap.timestamp, true);
+                        .min(effective_ts);
+                    self.start_session("idle".into(), None, idle_start, effective_ts, true);
                 }
                 Some(s) => {
-                    s.ended_at = s.ended_at.max(snap.timestamp);
+                    s.ended_at = s.ended_at.max(effective_ts);
                     s.duration_sec = s.ended_at - s.started_at;
                 }
                 None => {
                     let idle_start = self
                         .floor
                         .map_or(last_input_at, |f| last_input_at.max(f))
-                        .min(snap.timestamp);
-                    self.start_session("idle".into(), None, idle_start, snap.timestamp, true);
+                        .min(effective_ts);
+                    self.start_session("idle".into(), None, idle_start, effective_ts, true);
                 }
             }
             return Ok(());
@@ -183,17 +201,17 @@ impl SessionTracker {
 
         match self.active.as_mut() {
             Some(s) if !s.is_idle && s.raw_app_id == snap.raw_app_id => {
-                s.ended_at = s.ended_at.max(snap.timestamp);
+                s.ended_at = s.ended_at.max(effective_ts);
                 s.duration_sec = s.ended_at - s.started_at;
                 s.window_title = snap.window_title;
             }
             Some(_) => {
-                self.finalize_active(snap.timestamp);
+                self.finalize_active(effective_ts);
                 self.start_session(
                     snap.raw_app_id,
                     snap.window_title,
-                    snap.timestamp,
-                    snap.timestamp,
+                    effective_ts,
+                    effective_ts,
                     false,
                 );
             }
@@ -201,8 +219,8 @@ impl SessionTracker {
                 self.start_session(
                     snap.raw_app_id,
                     snap.window_title,
-                    snap.timestamp,
-                    snap.timestamp,
+                    effective_ts,
+                    effective_ts,
                     false,
                 );
             }
@@ -351,15 +369,69 @@ mod tests {
     #[test]
     fn test_idle_backdates_to_last_input() {
         let mut mock = MockActivityCollector::new(vec![
-            ActivitySnapshot { timestamp: 0, raw_app_id: "code-oss".into(), window_title: Some("lib.rs".into()), idle_sec: 0, is_locked: false },
-            ActivitySnapshot { timestamp: 50, raw_app_id: "code-oss".into(), window_title: Some("lib.rs".into()), idle_sec: 0, is_locked: false },
-            ActivitySnapshot { timestamp: 100, raw_app_id: "code-oss".into(), window_title: Some("lib.rs".into()), idle_sec: 0, is_locked: false },
-            ActivitySnapshot { timestamp: 150, raw_app_id: "code-oss".into(), window_title: Some("lib.rs".into()), idle_sec: 50, is_locked: false },
-            ActivitySnapshot { timestamp: 200, raw_app_id: "code-oss".into(), window_title: Some("lib.rs".into()), idle_sec: 100, is_locked: false },
-            ActivitySnapshot { timestamp: 250, raw_app_id: "code-oss".into(), window_title: Some("lib.rs".into()), idle_sec: 150, is_locked: false },
-            ActivitySnapshot { timestamp: 300, raw_app_id: "code-oss".into(), window_title: Some("lib.rs".into()), idle_sec: 200, is_locked: false },
-            ActivitySnapshot { timestamp: 350, raw_app_id: "code-oss".into(), window_title: Some("lib.rs".into()), idle_sec: 250, is_locked: false },
-            ActivitySnapshot { timestamp: 400, raw_app_id: "code-oss".into(), window_title: Some("lib.rs".into()), idle_sec: 300, is_locked: false },
+            ActivitySnapshot {
+                timestamp: 0,
+                raw_app_id: "code-oss".into(),
+                window_title: Some("lib.rs".into()),
+                idle_sec: 0,
+                is_locked: false,
+            },
+            ActivitySnapshot {
+                timestamp: 50,
+                raw_app_id: "code-oss".into(),
+                window_title: Some("lib.rs".into()),
+                idle_sec: 0,
+                is_locked: false,
+            },
+            ActivitySnapshot {
+                timestamp: 100,
+                raw_app_id: "code-oss".into(),
+                window_title: Some("lib.rs".into()),
+                idle_sec: 0,
+                is_locked: false,
+            },
+            ActivitySnapshot {
+                timestamp: 150,
+                raw_app_id: "code-oss".into(),
+                window_title: Some("lib.rs".into()),
+                idle_sec: 50,
+                is_locked: false,
+            },
+            ActivitySnapshot {
+                timestamp: 200,
+                raw_app_id: "code-oss".into(),
+                window_title: Some("lib.rs".into()),
+                idle_sec: 100,
+                is_locked: false,
+            },
+            ActivitySnapshot {
+                timestamp: 250,
+                raw_app_id: "code-oss".into(),
+                window_title: Some("lib.rs".into()),
+                idle_sec: 150,
+                is_locked: false,
+            },
+            ActivitySnapshot {
+                timestamp: 300,
+                raw_app_id: "code-oss".into(),
+                window_title: Some("lib.rs".into()),
+                idle_sec: 200,
+                is_locked: false,
+            },
+            ActivitySnapshot {
+                timestamp: 350,
+                raw_app_id: "code-oss".into(),
+                window_title: Some("lib.rs".into()),
+                idle_sec: 250,
+                is_locked: false,
+            },
+            ActivitySnapshot {
+                timestamp: 400,
+                raw_app_id: "code-oss".into(),
+                window_title: Some("lib.rs".into()),
+                idle_sec: 300,
+                is_locked: false,
+            },
         ]);
 
         let mut tracker = SessionTracker::new(Platform::Linux, 300, 60);
@@ -386,10 +458,34 @@ mod tests {
     #[test]
     fn test_screen_lock_finalizes_and_stops_tracking() {
         let mut mock = MockActivityCollector::new(vec![
-            ActivitySnapshot { timestamp: 0, raw_app_id: "code-oss".into(), window_title: Some("lib.rs".into()), idle_sec: 0, is_locked: false },
-            ActivitySnapshot { timestamp: 50, raw_app_id: "code-oss".into(), window_title: Some("lib.rs".into()), idle_sec: 0, is_locked: true },
-            ActivitySnapshot { timestamp: 100, raw_app_id: "code-oss".into(), window_title: Some("lib.rs".into()), idle_sec: 50, is_locked: true },
-            ActivitySnapshot { timestamp: 150, raw_app_id: "brave-browser".into(), window_title: Some("Docs".into()), idle_sec: 0, is_locked: false },
+            ActivitySnapshot {
+                timestamp: 0,
+                raw_app_id: "code-oss".into(),
+                window_title: Some("lib.rs".into()),
+                idle_sec: 0,
+                is_locked: false,
+            },
+            ActivitySnapshot {
+                timestamp: 50,
+                raw_app_id: "code-oss".into(),
+                window_title: Some("lib.rs".into()),
+                idle_sec: 0,
+                is_locked: true,
+            },
+            ActivitySnapshot {
+                timestamp: 100,
+                raw_app_id: "code-oss".into(),
+                window_title: Some("lib.rs".into()),
+                idle_sec: 50,
+                is_locked: true,
+            },
+            ActivitySnapshot {
+                timestamp: 150,
+                raw_app_id: "brave-browser".into(),
+                window_title: Some("Docs".into()),
+                idle_sec: 0,
+                is_locked: false,
+            },
         ]);
 
         let mut tracker = SessionTracker::new(Platform::Linux, 300, 60);
@@ -413,10 +509,34 @@ mod tests {
     #[test]
     fn test_locked_time_is_not_counted_as_idle() {
         let mut mock = MockActivityCollector::new(vec![
-            ActivitySnapshot { timestamp: 0, raw_app_id: "code-oss".into(), window_title: None, idle_sec: 0, is_locked: false },
-            ActivitySnapshot { timestamp: 50, raw_app_id: "code-oss".into(), window_title: None, idle_sec: 0, is_locked: true },
-            ActivitySnapshot { timestamp: 500, raw_app_id: "code-oss".into(), window_title: None, idle_sec: 450, is_locked: true },
-            ActivitySnapshot { timestamp: 600, raw_app_id: "code-oss".into(), window_title: None, idle_sec: 500, is_locked: false },
+            ActivitySnapshot {
+                timestamp: 0,
+                raw_app_id: "code-oss".into(),
+                window_title: None,
+                idle_sec: 0,
+                is_locked: false,
+            },
+            ActivitySnapshot {
+                timestamp: 50,
+                raw_app_id: "code-oss".into(),
+                window_title: None,
+                idle_sec: 0,
+                is_locked: true,
+            },
+            ActivitySnapshot {
+                timestamp: 500,
+                raw_app_id: "code-oss".into(),
+                window_title: None,
+                idle_sec: 450,
+                is_locked: true,
+            },
+            ActivitySnapshot {
+                timestamp: 600,
+                raw_app_id: "code-oss".into(),
+                window_title: None,
+                idle_sec: 500,
+                is_locked: false,
+            },
         ]);
 
         let mut tracker = SessionTracker::new(Platform::Linux, 300, 500);
@@ -434,9 +554,27 @@ mod tests {
     #[test]
     fn test_sleep_gap_is_not_counted_as_idle() {
         let mut mock = MockActivityCollector::new(vec![
-            ActivitySnapshot { timestamp: 0, raw_app_id: "code-oss".into(), window_title: None, idle_sec: 0, is_locked: false },
-            ActivitySnapshot { timestamp: 30, raw_app_id: "code-oss".into(), window_title: None, idle_sec: 0, is_locked: false },
-            ActivitySnapshot { timestamp: 36_000, raw_app_id: "code-oss".into(), window_title: None, idle_sec: 36_000, is_locked: false },
+            ActivitySnapshot {
+                timestamp: 0,
+                raw_app_id: "code-oss".into(),
+                window_title: None,
+                idle_sec: 0,
+                is_locked: false,
+            },
+            ActivitySnapshot {
+                timestamp: 30,
+                raw_app_id: "code-oss".into(),
+                window_title: None,
+                idle_sec: 0,
+                is_locked: false,
+            },
+            ActivitySnapshot {
+                timestamp: 36_000,
+                raw_app_id: "code-oss".into(),
+                window_title: None,
+                idle_sec: 36_000,
+                is_locked: false,
+            },
         ]);
 
         let mut tracker = SessionTracker::new(Platform::Linux, 300, 60);
@@ -492,16 +630,76 @@ mod tests {
     #[test]
     fn test_transition_from_idle_back_to_active_app() {
         let mut mock = MockActivityCollector::new(vec![
-            ActivitySnapshot { timestamp: 0, raw_app_id: "code-oss".into(), window_title: Some("lib.rs".into()), idle_sec: 0, is_locked: false },
-            ActivitySnapshot { timestamp: 50, raw_app_id: "code-oss".into(), window_title: Some("lib.rs".into()), idle_sec: 0, is_locked: false },
-            ActivitySnapshot { timestamp: 100, raw_app_id: "code-oss".into(), window_title: Some("lib.rs".into()), idle_sec: 0, is_locked: false },
-            ActivitySnapshot { timestamp: 150, raw_app_id: "code-oss".into(), window_title: Some("lib.rs".into()), idle_sec: 50, is_locked: false },
-            ActivitySnapshot { timestamp: 200, raw_app_id: "code-oss".into(), window_title: Some("lib.rs".into()), idle_sec: 100, is_locked: false },
-            ActivitySnapshot { timestamp: 250, raw_app_id: "code-oss".into(), window_title: Some("lib.rs".into()), idle_sec: 150, is_locked: false },
-            ActivitySnapshot { timestamp: 300, raw_app_id: "code-oss".into(), window_title: Some("lib.rs".into()), idle_sec: 200, is_locked: false },
-            ActivitySnapshot { timestamp: 350, raw_app_id: "code-oss".into(), window_title: Some("lib.rs".into()), idle_sec: 250, is_locked: false },
-            ActivitySnapshot { timestamp: 400, raw_app_id: "code-oss".into(), window_title: Some("lib.rs".into()), idle_sec: 300, is_locked: false },
-            ActivitySnapshot { timestamp: 450, raw_app_id: "brave-browser".into(), window_title: Some("Docs".into()), idle_sec: 0, is_locked: false },
+            ActivitySnapshot {
+                timestamp: 0,
+                raw_app_id: "code-oss".into(),
+                window_title: Some("lib.rs".into()),
+                idle_sec: 0,
+                is_locked: false,
+            },
+            ActivitySnapshot {
+                timestamp: 50,
+                raw_app_id: "code-oss".into(),
+                window_title: Some("lib.rs".into()),
+                idle_sec: 0,
+                is_locked: false,
+            },
+            ActivitySnapshot {
+                timestamp: 100,
+                raw_app_id: "code-oss".into(),
+                window_title: Some("lib.rs".into()),
+                idle_sec: 0,
+                is_locked: false,
+            },
+            ActivitySnapshot {
+                timestamp: 150,
+                raw_app_id: "code-oss".into(),
+                window_title: Some("lib.rs".into()),
+                idle_sec: 50,
+                is_locked: false,
+            },
+            ActivitySnapshot {
+                timestamp: 200,
+                raw_app_id: "code-oss".into(),
+                window_title: Some("lib.rs".into()),
+                idle_sec: 100,
+                is_locked: false,
+            },
+            ActivitySnapshot {
+                timestamp: 250,
+                raw_app_id: "code-oss".into(),
+                window_title: Some("lib.rs".into()),
+                idle_sec: 150,
+                is_locked: false,
+            },
+            ActivitySnapshot {
+                timestamp: 300,
+                raw_app_id: "code-oss".into(),
+                window_title: Some("lib.rs".into()),
+                idle_sec: 200,
+                is_locked: false,
+            },
+            ActivitySnapshot {
+                timestamp: 350,
+                raw_app_id: "code-oss".into(),
+                window_title: Some("lib.rs".into()),
+                idle_sec: 250,
+                is_locked: false,
+            },
+            ActivitySnapshot {
+                timestamp: 400,
+                raw_app_id: "code-oss".into(),
+                window_title: Some("lib.rs".into()),
+                idle_sec: 300,
+                is_locked: false,
+            },
+            ActivitySnapshot {
+                timestamp: 450,
+                raw_app_id: "brave-browser".into(),
+                window_title: Some("Docs".into()),
+                idle_sec: 0,
+                is_locked: false,
+            },
         ]);
 
         let mut tracker = SessionTracker::new(Platform::Linux, 300, 60);
@@ -517,7 +715,9 @@ mod tests {
         assert_eq!(idle.ended_at, 450);
         assert_eq!(idle.duration_sec, 350);
 
-        let resumed = tracker.active_session().expect("active session should resume");
+        let resumed = tracker
+            .active_session()
+            .expect("active session should resume");
         assert!(!resumed.is_idle);
         assert!(!resumed.is_finalized);
         assert_eq!(resumed.raw_app_id, "brave-browser");
@@ -572,7 +772,9 @@ mod tests {
         assert_eq!(finished.duration_sec, 30);
 
         tracker.poll(&mut mock).unwrap();
-        let idle = tracker.active_session().expect("idle session should start after unlock");
+        let idle = tracker
+            .active_session()
+            .expect("idle session should start after unlock");
         assert!(idle.is_idle);
         assert_eq!(idle.started_at, 200);
         assert_eq!(idle.ended_at, 250);
@@ -624,7 +826,9 @@ mod tests {
         assert_eq!(first.ended_at, 10_005);
         assert_eq!(first.duration_sec, 5);
 
-        let second = tracker.active_session().expect("new session after rollback");
+        let second = tracker
+            .active_session()
+            .expect("new session after rollback");
         assert!(!second.is_finalized);
         assert_eq!(second.started_at, 6_400);
         assert_eq!(second.ended_at, 6_405);
@@ -668,5 +872,119 @@ mod tests {
         assert_eq!(active.started_at, 10_000);
         assert_eq!(active.ended_at, 10_005);
         assert_eq!(active.duration_sec, 5);
+    }
+
+    #[test]
+    fn test_small_backward_jitter_on_switch_and_after_lock_preserves_floor() {
+        // App switch with delta = -3 must not shrink previous session.
+        let mut mock = MockActivityCollector::new(vec![
+            ActivitySnapshot {
+                timestamp: 100,
+                raw_app_id: "code-oss".into(),
+                window_title: None,
+                idle_sec: 0,
+                is_locked: false,
+            },
+            ActivitySnapshot {
+                timestamp: 105,
+                raw_app_id: "code-oss".into(),
+                window_title: None,
+                idle_sec: 0,
+                is_locked: false,
+            },
+            ActivitySnapshot {
+                timestamp: 102,
+                raw_app_id: "brave-browser".into(),
+                window_title: None,
+                idle_sec: 0,
+                is_locked: false,
+            },
+        ]);
+        let mut tracker = SessionTracker::new(Platform::Linux, 300, 60);
+        for _ in 0..3 {
+            tracker.poll(&mut mock).unwrap();
+        }
+        assert_eq!(tracker.finalized_sessions().len(), 1);
+        let prev = &tracker.finalized_sessions()[0];
+        assert_eq!(prev.started_at, 100);
+        assert_eq!(prev.ended_at, 105);
+        assert_eq!(prev.duration_sec, 5);
+        let next = tracker.active_session().unwrap();
+        assert_eq!(next.raw_app_id, "brave-browser");
+        assert_eq!(next.started_at, 105);
+
+        // Start from None after lock with delta = -3 must not overlap floor.
+        let mut mock_lock = MockActivityCollector::new(vec![
+            ActivitySnapshot {
+                timestamp: 100,
+                raw_app_id: "code-oss".into(),
+                window_title: None,
+                idle_sec: 0,
+                is_locked: false,
+            },
+            ActivitySnapshot {
+                timestamp: 105,
+                raw_app_id: "code-oss".into(),
+                window_title: None,
+                idle_sec: 0,
+                is_locked: true,
+            },
+            ActivitySnapshot {
+                timestamp: 102,
+                raw_app_id: "brave-browser".into(),
+                window_title: None,
+                idle_sec: 0,
+                is_locked: false,
+            },
+        ]);
+        let mut lock_tracker = SessionTracker::new(Platform::Linux, 300, 60);
+        for _ in 0..3 {
+            lock_tracker.poll(&mut mock_lock).unwrap();
+        }
+        assert_eq!(lock_tracker.finalized_sessions()[0].ended_at, 105);
+        let resumed = lock_tracker.active_session().unwrap();
+        assert_eq!(resumed.started_at, 105);
+        assert_eq!(resumed.ended_at, 105);
+    }
+
+    #[test]
+    fn test_finalize_at_flushes_and_clamps_active_session() {
+        let mut mock = MockActivityCollector::new(vec![ActivitySnapshot {
+            timestamp: 100,
+            raw_app_id: "code-oss".into(),
+            window_title: Some("lib.rs".into()),
+            idle_sec: 0,
+            is_locked: false,
+        }]);
+        let mut tracker = SessionTracker::new(Platform::Linux, 300, 60);
+        tracker.poll(&mut mock).unwrap();
+
+        tracker.finalize_at(107);
+        assert!(tracker.active_session().is_none());
+        let finalized = tracker.finalized_sessions();
+        assert_eq!(finalized.len(), 1);
+        assert!(finalized[0].is_finalized);
+        assert_eq!(finalized[0].started_at, 100);
+        assert_eq!(finalized[0].ended_at, 107);
+        assert_eq!(finalized[0].duration_sec, 7);
+
+        // Finalizing when no session is active is a no-op.
+        tracker.finalize_at(200);
+        assert_eq!(tracker.finalized_sessions().len(), 1);
+
+        // Shutdown after a gap > max_poll_gap_sec (60) caps at the last checkpoint.
+        let mut gap_mock = MockActivityCollector::new(vec![ActivitySnapshot {
+            timestamp: 100,
+            raw_app_id: "code-oss".into(),
+            window_title: None,
+            idle_sec: 0,
+            is_locked: false,
+        }]);
+        let mut gap_tracker = SessionTracker::new(Platform::Linux, 300, 60);
+        gap_tracker.poll(&mut gap_mock).unwrap();
+        gap_tracker.finalize_at(10_000);
+        let gap_finished = &gap_tracker.finalized_sessions()[0];
+        assert_eq!(gap_finished.ended_at, 100);
+        assert_eq!(gap_finished.duration_sec, 0);
     }
 }

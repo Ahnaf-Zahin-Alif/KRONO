@@ -1,6 +1,7 @@
 use krono_core::{Platform, Session, SessionTracker};
-use rusqlite::{params, Connection};
+use rusqlite::{params, Connection, OpenFlags};
 use std::path::{Path, PathBuf};
+use std::process::Command;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AppTotal {
@@ -25,6 +26,18 @@ impl SessionStore {
         Self::init(conn)
     }
 
+    pub fn open_read_only(path: impl AsRef<Path>) -> Result<Self, String> {
+        let path = path.as_ref();
+        let conn = Connection::open_with_flags(
+            path,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )
+        .map_err(|e| format!("failed to open sqlite db read-only {}: {e}", path.display()))?;
+        conn.execute_batch("PRAGMA busy_timeout = 3000;")
+            .map_err(|e| format!("failed to set busy_timeout: {e}"))?;
+        Ok(Self { conn })
+    }
+
     pub fn open_in_memory() -> Result<Self, String> {
         let conn = Connection::open_in_memory()
             .map_err(|e| format!("failed to open in-memory sqlite db: {e}"))?;
@@ -33,8 +46,8 @@ impl SessionStore {
 
     fn init(conn: Connection) -> Result<Self, String> {
         conn.execute_batch(
-            "PRAGMA journal_mode = WAL;
-             PRAGMA busy_timeout = 3000;
+            "PRAGMA busy_timeout = 3000;
+             PRAGMA journal_mode = WAL;
              CREATE TABLE IF NOT EXISTS sessions (
                 id TEXT PRIMARY KEY,
                 raw_app_id TEXT NOT NULL,
@@ -46,7 +59,8 @@ impl SessionStore {
                 is_idle INTEGER NOT NULL,
                 is_finalized INTEGER NOT NULL
             );
-            CREATE INDEX IF NOT EXISTS idx_sessions_started_at ON sessions(started_at);",
+            CREATE INDEX IF NOT EXISTS idx_sessions_ended_at ON sessions(ended_at);
+            DROP INDEX IF EXISTS idx_sessions_started_at;",
         )
         .map_err(|e| format!("failed to initialize schema: {e}"))?;
         Ok(Self { conn })
@@ -54,6 +68,15 @@ impl SessionStore {
 
     pub fn upsert_session(&self, s: &Session) -> Result<(), String> {
         upsert_with(&self.conn, s)
+    }
+
+    pub fn finalize_stale(&self) -> Result<usize, String> {
+        self.conn
+            .execute(
+                "UPDATE sessions SET is_finalized = 1 WHERE is_finalized = 0",
+                [],
+            )
+            .map_err(|e| format!("failed to finalize stale sessions: {e}"))
     }
 
     pub fn sync_tracker(&mut self, tracker: &mut SessionTracker) -> Result<(), String> {
@@ -101,6 +124,45 @@ impl SessionStore {
 
         rows.collect::<Result<Vec<_>, _>>()
             .map_err(|e| format!("failed to read app_totals row: {e}"))
+    }
+
+    pub fn recent_sessions(&self, limit: usize) -> Result<Vec<Session>, String> {
+        let limit_i64 = i64::try_from(limit).unwrap_or(i64::MAX);
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT id, raw_app_id, platform, window_title,
+                        started_at, ended_at, duration_sec, is_idle, is_finalized
+                 FROM sessions
+                 ORDER BY ended_at DESC, started_at DESC
+                 LIMIT ?1",
+            )
+            .map_err(|e| format!("failed to prepare recent_sessions query: {e}"))?;
+
+        let rows = stmt
+            .query_map(params![limit_i64], |row| {
+                let platform_raw: String = row.get(2)?;
+                let platform = match platform_raw.as_str() {
+                    "windows" => Platform::Windows,
+                    "android" => Platform::Android,
+                    _ => Platform::Linux,
+                };
+                Ok(Session {
+                    id: row.get(0)?,
+                    raw_app_id: row.get(1)?,
+                    platform,
+                    window_title: row.get(3)?,
+                    started_at: row.get(4)?,
+                    ended_at: row.get(5)?,
+                    duration_sec: row.get(6)?,
+                    is_idle: row.get::<_, i64>(7)? != 0,
+                    is_finalized: row.get::<_, i64>(8)? != 0,
+                })
+            })
+            .map_err(|e| format!("failed to query recent_sessions: {e}"))?;
+
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(|e| format!("failed to read recent_sessions row: {e}"))
     }
 
     pub fn session_count(&self) -> Result<i64, String> {
@@ -163,6 +225,35 @@ pub fn default_db_path() -> PathBuf {
         .join("krono.db")
 }
 
+pub fn format_duration(sec: i64) -> String {
+    let clamped = sec.max(0);
+    let h = clamped / 3600;
+    let m = (clamped % 3600) / 60;
+    let s = clamped % 60;
+    if h > 0 {
+        format!("{h}h {m:02}m {s:02}s")
+    } else if m > 0 {
+        format!("{m}m {s:02}s")
+    } else {
+        format!("{s}s")
+    }
+}
+
+pub fn local_midnight_unix_sec() -> Result<i64, String> {
+    let output = Command::new("date")
+        .args(["-d", "today 00:00:00", "+%s"])
+        .output()
+        .map_err(|e| format!("failed to run date: {e}"))?;
+    if !output.status.success() {
+        return Err(format!("date exited with status {}", output.status));
+    }
+    let text =
+        std::str::from_utf8(&output.stdout).map_err(|e| format!("date output not utf-8: {e}"))?;
+    text.trim()
+        .parse::<i64>()
+        .map_err(|e| format!("invalid timestamp from date: {e}"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -210,10 +301,34 @@ mod tests {
         let mut tracker = SessionTracker::new(Platform::Linux, 300, 60);
 
         let mut mock = MockActivityCollector::new(vec![
-            ActivitySnapshot { timestamp: 0, raw_app_id: "code-oss".into(), window_title: Some("a".into()), idle_sec: 0, is_locked: false },
-            ActivitySnapshot { timestamp: 30, raw_app_id: "code-oss".into(), window_title: Some("b".into()), idle_sec: 0, is_locked: false },
-            ActivitySnapshot { timestamp: 60, raw_app_id: "zen".into(), window_title: Some("Docs".into()), idle_sec: 0, is_locked: false },
-            ActivitySnapshot { timestamp: 100, raw_app_id: "zen".into(), window_title: Some("Docs".into()), idle_sec: 0, is_locked: false },
+            ActivitySnapshot {
+                timestamp: 0,
+                raw_app_id: "code-oss".into(),
+                window_title: Some("a".into()),
+                idle_sec: 0,
+                is_locked: false,
+            },
+            ActivitySnapshot {
+                timestamp: 30,
+                raw_app_id: "code-oss".into(),
+                window_title: Some("b".into()),
+                idle_sec: 0,
+                is_locked: false,
+            },
+            ActivitySnapshot {
+                timestamp: 60,
+                raw_app_id: "zen".into(),
+                window_title: Some("Docs".into()),
+                idle_sec: 0,
+                is_locked: false,
+            },
+            ActivitySnapshot {
+                timestamp: 100,
+                raw_app_id: "zen".into(),
+                window_title: Some("Docs".into()),
+                idle_sec: 0,
+                is_locked: false,
+            },
         ]);
 
         for _ in 0..4 {
@@ -290,11 +405,7 @@ mod tests {
         }
 
         let bare = format!("krono-test-{}.db", std::process::id());
-        let _cleanup = Cleanup([
-            bare.clone(),
-            format!("{bare}-wal"),
-            format!("{bare}-shm"),
-        ]);
+        let _cleanup = Cleanup([bare.clone(), format!("{bare}-wal"), format!("{bare}-shm")]);
 
         let store = SessionStore::open(&bare).unwrap();
         let mode: String = store
@@ -302,6 +413,58 @@ mod tests {
             .query_row("PRAGMA journal_mode", [], |r| r.get(0))
             .unwrap();
         assert_eq!(mode.to_lowercase(), "wal");
+        let timeout: i64 = store
+            .conn
+            .query_row("PRAGMA busy_timeout", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(timeout, 3000);
         assert_eq!(store.session_count().unwrap(), 0);
+
+        store
+            .upsert_session(&Session {
+                id: "00000000-0000-4000-8000-000000000010".into(),
+                raw_app_id: "older".into(),
+                platform: Platform::Linux,
+                window_title: None,
+                started_at: 10,
+                ended_at: 20,
+                duration_sec: 10,
+                is_idle: false,
+                is_finalized: true,
+            })
+            .unwrap();
+        store
+            .upsert_session(&Session {
+                id: "00000000-0000-4000-8000-000000000011".into(),
+                raw_app_id: "newer".into(),
+                platform: Platform::Linux,
+                window_title: Some("Title".into()),
+                started_at: 30,
+                ended_at: 60,
+                duration_sec: 30,
+                is_idle: false,
+                is_finalized: false,
+            })
+            .unwrap();
+
+        let ro = SessionStore::open_read_only(&bare).unwrap();
+        let recent = ro.recent_sessions(1).unwrap();
+        assert_eq!(recent.len(), 1);
+        assert_eq!(recent[0].raw_app_id, "newer");
+        assert_eq!(recent[0].window_title.as_deref(), Some("Title"));
+        assert!(!recent[0].is_finalized);
+
+        assert_eq!(store.finalize_stale().unwrap(), 1);
+        let recent_after = ro.recent_sessions(1).unwrap();
+        assert!(recent_after[0].is_finalized);
+    }
+
+    #[test]
+    fn test_format_duration() {
+        assert_eq!(format_duration(-1), "0s");
+        assert_eq!(format_duration(0), "0s");
+        assert_eq!(format_duration(59), "59s");
+        assert_eq!(format_duration(60), "1m 00s");
+        assert_eq!(format_duration(3661), "1h 01m 01s");
     }
 }
